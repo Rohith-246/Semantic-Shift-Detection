@@ -33,55 +33,91 @@ STOP_WORDS = {
 }
 
 # -------------------------------------------------------------
-# 1. CORE ENCODER ARCHITECTURE
+# 1. CORE ENCODER ARCHITECTURE (SLIDING WINDOW + SUBWORD POOL)
 # -------------------------------------------------------------
 class SemanticShiftEncoder(nn.Module):
     def __init__(self, model_name: str = "bert-base-uncased"):
         super().__init__()
         self.encoder = AutoModel.from_pretrained(model_name, output_hidden_states=True)
 
-    def forward(self, encodings, target_indices):
+    def forward(self, encodings, target_token_lists):
         outputs = self.encoder(**encodings)
         hidden_states = torch.stack(outputs.hidden_states[-4:], dim=0).sum(dim=0)
         embeddings = []
-        for i, idx in enumerate(target_indices):
-            if idx == -1:
-                embeddings.append(hidden_states[i, 0])
-            else:
-                embeddings.append(hidden_states[i, idx])
+        for i, idx_list in enumerate(target_token_lists):
+            # Mean-pool all subword tokens for the occurrence (falls back to [CLS] at [0] if empty)
+            embeddings.append(hidden_states[i, idx_list].mean(dim=0))
         return torch.stack(embeddings)
 
 
-def find_target_token_index(tokenizer, sentence: str, target_word: str) -> int:
+def _find_char_spans(text: str, target_word: str) -> List[Tuple[int, int]]:
     base_word = target_word.split("_")[0].lower().strip()
-    clean_sentence = sentence.lower()
-    match = re.search(r"\b" + re.escape(base_word) + r"\b", clean_sentence)
-    if not match:
-        match = re.search(re.escape(base_word), clean_sentence)
-        if not match:
-            return -1
-
-    start_char, end_char = match.start(), match.end()
-    encoding = tokenizer(
-        sentence,
-        return_offsets_mapping=True,
-        truncation=True,
-        return_tensors="pt",
-    )
-    offsets = encoding.offset_mapping[0]
-    for idx, (tok_start, tok_end) in enumerate(offsets):
-        if tok_start <= start_char < tok_end or tok_start < end_char <= tok_end:
-            return idx
-    return -1
+    clean_text = text.lower()
+    matches = list(re.finditer(r"\b" + re.escape(base_word) + r"\b", clean_text))
+    if not matches:
+        matches = list(re.finditer(re.escape(base_word), clean_text))
+    return [(m.start(), m.end()) for m in matches]
 
 
-def make_batch(tokenizer, sentences: List[str], target_word: str, device="cpu"):
-    plain_sentences = [" ".join(w.split("_")[0] for w in s.split()) for s in sentences]
-    encodings = tokenizer(plain_sentences, padding=True, truncation=True, return_tensors="pt")
-    target_indices = [find_target_token_index(tokenizer, s, target_word) for s in sentences]
+def make_batch(
+    tokenizer,
+    sentences: List[str],
+    target_word: str,
+    device: str = "cpu",
+    max_length: int = 512,
+    stride: int = 128,
+):
+    chunk_features = []
+    target_token_lists = []
+
+    for s in sentences:
+        plain = " ".join(w.split("_")[0] for w in s.split())
+        spans = _find_char_spans(plain, target_word)
+
+        enc = tokenizer(
+            plain,
+            return_offsets_mapping=True,
+            return_overflowing_tokens=True,
+            max_length=max_length,
+            stride=stride,
+            truncation=True,
+        )
+
+        matched_any_chunk = False
+        for chunk_idx in range(len(enc["input_ids"])):
+            offsets = enc["offset_mapping"][chunk_idx]
+            matched_tokens = []
+
+            for start_char, end_char in spans:
+                subword_idxs = [
+                    tok_i
+                    for tok_i, (tok_start, tok_end) in enumerate(offsets)
+                    if not (tok_start == 0 and tok_end == 0)
+                    and tok_start < end_char
+                    and tok_end > start_char
+                ]
+                if subword_idxs:
+                    matched_tokens.extend(subword_idxs)
+
+            if matched_tokens:
+                matched_any_chunk = True
+                chunk_features.append({
+                    "input_ids": enc["input_ids"][chunk_idx],
+                    "attention_mask": enc["attention_mask"][chunk_idx],
+                })
+                target_token_lists.append(sorted(set(matched_tokens)))
+
+        # Fallback to [CLS] on the first chunk only if the target word never appeared anywhere
+        if not matched_any_chunk and len(enc["input_ids"]) > 0:
+            chunk_features.append({
+                "input_ids": enc["input_ids"][0],
+                "attention_mask": enc["attention_mask"][0],
+            })
+            target_token_lists.append([0])
+
+    encodings = tokenizer.pad(chunk_features, return_tensors="pt")
     encodings = {k: v.to(device) for k, v in encodings.items()}
-    return encodings, target_indices
-
+    return encodings, target_token_lists
 
 # -------------------------------------------------------------
 # 2. CACHED MODEL LOADER
@@ -125,6 +161,7 @@ def compute_distributional_distance(emb1: torch.Tensor, emb2: torch.Tensor) -> f
     c2 = KMeans(n_clusters=k2, n_init=5, random_state=42).fit(pts2).cluster_centers_ if len(pts2) >= 2 else pts2
 
     dist_matrix = cdist(c1, c2, metric="cosine")
+    print("3. c1/c2:", c1.shape, c2.shape, "dist_matrix:", dist_matrix)
     row_ind, col_ind = linear_sum_assignment(dist_matrix)
     return float(dist_matrix[row_ind, col_ind].mean())
 
