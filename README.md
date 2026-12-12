@@ -8,6 +8,9 @@ sdk_version: 6.26.0
 app_file: app.py
 pinned: false
 ---
+# HERE YOU GO DIRECT LINK 
+
+https://semantic-shift-detection-cs9htc5jqjjznwuzjej5nv.streamlit.app
 
 # Semantic Shift Detection
 
